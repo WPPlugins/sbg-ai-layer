@@ -1,0 +1,601 @@
+<?php
+if (!defined('ABSPATH')) {
+    exit;
+}
+
+/**
+ * SBG AI Layer.
+ */
+class SBGAILA_AI_Layer
+{
+    public const OPT_CACHE = 'sbgaila_ai_layer_cache';
+    public const OPT_BUILD_INFO = 'sbgaila_ai_layer_build_info';
+
+    private const LEGACY_OPT_CACHE = 'sbg_ai_layer_cache';
+    private const LEGACY_OPT_BUILD_INFO = 'sbg_ai_layer_build_info';
+
+    public const CRON_HOOK_RECUR = 'sbgaila_ai_layer_rebuild';
+    public const CRON_HOOK_ONCE = 'sbgaila_ai_layer_rebuild_once';
+
+    private const DEFAULT_EXCERPT_WORDS = 70;
+    private const DEFAULT_EXCERPT_MAX_CHARS = 600;
+
+    public static function features(): array
+    {
+        $features = [
+            'remote_processing' => false,
+            'advanced_indexing' => false,
+            'license_required' => false,
+        ];
+
+        return apply_filters('sbgaila_ai_layer_features', $features);
+    }
+
+    public function __construct()
+    {
+        add_action('init', [$this, 'add_rewrite_rules']);
+        add_action('init', [$this, 'extensions_init'], 20);
+
+        add_filter('query_vars', [$this, 'register_query_vars']);
+        add_action('template_redirect', [$this, 'handle_endpoints']);
+
+        add_action(self::CRON_HOOK_RECUR, [$this, 'rebuild_cache']);
+        add_action(self::CRON_HOOK_ONCE, [$this, 'rebuild_cache']);
+
+        add_action('save_post', [$this, 'schedule_rebuild']);
+        add_action('deleted_post', [$this, 'schedule_rebuild']);
+        add_action('wp_update_nav_menu', [$this, 'schedule_rebuild']);
+    }
+
+    public function extensions_init(): void
+    {
+        do_action('sbgaila_ai_layer_init', $this);
+    }
+
+    public static function activate(): void
+    {
+        if (!wp_next_scheduled(self::CRON_HOOK_RECUR)) {
+            wp_schedule_event(time() + 300, 'twicedaily', self::CRON_HOOK_RECUR);
+        }
+
+        $layer = new self();
+        $layer->migrate_legacy_options();
+        $layer->add_rewrite_rules();
+        flush_rewrite_rules();
+        $layer->rebuild_cache();
+    }
+
+    public static function deactivate(): void
+    {
+        wp_clear_scheduled_hook(self::CRON_HOOK_RECUR);
+        wp_clear_scheduled_hook(self::CRON_HOOK_ONCE);
+        flush_rewrite_rules();
+    }
+
+    public function add_rewrite_rules(): void
+    {
+        add_rewrite_rule('^ai-discovery/?$', 'index.php?sbgaila_ai_endpoint=ai-discovery', 'top');
+        add_rewrite_rule('^\.well-known/llm-index\.json$', 'index.php?sbgaila_ai_endpoint=llm-index', 'top');
+        add_rewrite_rule('^\.well-known/llms\.txt$', 'index.php?sbgaila_ai_endpoint=llms-txt', 'top');
+        add_rewrite_rule('^\.well-known/ai-sitemap\.xml$', 'index.php?sbgaila_ai_endpoint=ai-sitemap', 'top');
+        add_rewrite_rule('^entities\.json$', 'index.php?sbgaila_ai_endpoint=entities', 'top');
+        add_rewrite_rule('^knowledge\.graph\.jsonld$', 'index.php?sbgaila_ai_endpoint=knowledge-graph', 'top');
+
+        // Backward-compatible root routes.
+        add_rewrite_rule('^llms\.txt$', 'index.php?sbgaila_ai_endpoint=llms-txt', 'top');
+        add_rewrite_rule('^ai-sitemap\.xml$', 'index.php?sbgaila_ai_endpoint=ai-sitemap', 'top');
+    }
+
+    public function register_query_vars(array $vars): array
+    {
+        $vars[] = 'sbgaila_ai_endpoint';
+        return $vars;
+    }
+
+    public function handle_endpoints(): void
+    {
+        $ep = get_query_var('sbgaila_ai_endpoint');
+        if (empty($ep)) {
+            return;
+        }
+
+        if (function_exists('nocache_headers')) {
+            nocache_headers();
+        }
+
+        $cache = $this->get_cache_option();
+        if (!is_array($cache) || empty($cache)) {
+            $this->rebuild_cache();
+            $cache = $this->get_cache_option();
+        }
+
+        $filter_payload = function (string $endpoint, string $content_type, $body) use ($cache) {
+            $payload = [
+                'endpoint' => $endpoint,
+                'content_type' => $content_type,
+                'body' => $body,
+                'cache' => $cache,
+                'built_at_gmt' => $cache['_build_info']['built_at_gmt'] ?? null,
+            ];
+
+            $payload = apply_filters('sbgaila_ai_layer_endpoint_payload', $payload, $this);
+
+            return (is_array($payload) && array_key_exists('body', $payload)) ? $payload['body'] : $body;
+        };
+
+        switch ($ep) {
+            case 'ai-discovery':
+                while (ob_get_level()) {
+                    @ob_end_clean();
+                }
+                header('Content-Type: text/html; charset=utf-8');
+
+                $html = $cache['ai_discovery_html'] ?? '<h1>AI Discovery</h1>';
+                $html = apply_filters('sbgaila_ai_layer_output_ai_discovery_html', $html, $cache, $this);
+                $html = $filter_payload('ai-discovery', 'text/html; charset=utf-8', $html);
+
+                echo wp_kses_post(is_string($html) ? $html : '');
+                exit;
+
+            case 'llm-index':
+                while (ob_get_level()) {
+                    @ob_end_clean();
+                }
+
+                $data = $cache['llm_index'] ?? [];
+                $data = apply_filters('sbgaila_ai_layer_output_llm_index', $data, $cache, $this);
+                $json = wp_json_encode($data, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT);
+                $json = $filter_payload('llm-index', 'application/json; charset=utf-8', $json);
+                $json = is_string($json) ? $json : '{}';
+
+                wp_send_json(json_decode($json, true), 200, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT);
+                break;
+
+            case 'llms-txt':
+                while (ob_get_level()) {
+                    @ob_end_clean();
+                }
+                header('Content-Type: text/plain; charset=utf-8');
+
+                $txt = $cache['llms_txt'] ?? '';
+                $txt = is_string($txt) ? $txt : '';
+                $txt = apply_filters('sbgaila_ai_layer_output_llms_txt', $txt, $cache, $this);
+                $txt = $filter_payload('llms-txt', 'text/plain; charset=utf-8', $txt);
+
+                echo esc_html(is_string($txt) ? $txt : '');
+                exit;
+
+            case 'ai-sitemap':
+                while (ob_get_level()) {
+                    @ob_end_clean();
+                }
+                header('Content-Type: application/xml; charset=utf-8');
+
+                $xml = $cache['ai_sitemap_xml'] ?? '';
+                $xml = is_string($xml) ? $xml : '';
+                $xml = str_replace(['<script/>', '<script></script>'], '', $xml);
+                $xml = apply_filters('sbgaila_ai_layer_output_ai_sitemap_xml', $xml, $cache, $this);
+                $xml = $filter_payload('ai-sitemap', 'application/xml; charset=utf-8', $xml);
+
+                                // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- XML payload is internally generated for the sitemap response.
+                echo is_string( $xml ) ? $xml : '';
+                exit;
+
+            case 'entities':
+                while (ob_get_level()) {
+                    @ob_end_clean();
+                }
+
+                $data = $cache['entities'] ?? [];
+                $data = apply_filters('sbgaila_ai_layer_output_entities', $data, $cache, $this);
+                $json = wp_json_encode($data, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT);
+                $json = $filter_payload('entities', 'application/json; charset=utf-8', $json);
+                $json = is_string($json) ? $json : '[]';
+
+                wp_send_json(json_decode($json, true), 200, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT);
+                break;
+
+            case 'knowledge-graph':
+                while (ob_get_level()) {
+                    @ob_end_clean();
+                }
+                header('Content-Type: application/ld+json; charset=utf-8');
+
+                $data = $cache['knowledge_graph'] ?? [];
+                $data = apply_filters('sbgaila_ai_layer_output_knowledge_graph', $data, $cache, $this);
+                $json = wp_json_encode($data, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT);
+                $json = $filter_payload('knowledge-graph', 'application/ld+json; charset=utf-8', $json);
+
+                                $decoded = json_decode( is_string( $json ) ? $json : '{}', true );
+                if ( ! is_array( $decoded ) ) {
+                    $decoded = [];
+                }
+
+                wp_send_json( $decoded, 200, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT );
+                break;
+
+            default:
+                while (ob_get_level()) {
+                    @ob_end_clean();
+                }
+                status_header(404);
+                header('Content-Type: text/plain; charset=utf-8');
+                echo esc_html__('SBG AI Layer: endpoint not found.', 'sbg-ai-layer');
+                exit;
+        }
+    }
+
+    public function schedule_rebuild(): void
+    {
+        if (!wp_next_scheduled(self::CRON_HOOK_ONCE)) {
+            wp_schedule_single_event(time() + 120, self::CRON_HOOK_ONCE);
+        }
+    }
+
+    public function rebuild_cache(): void
+    {
+        $data = $this->build_ai_layer();
+        $data = apply_filters('sbgaila_ai_layer_cache_data', $data, $this);
+
+        update_option(self::OPT_CACHE, $data, false);
+        delete_option(self::LEGACY_OPT_CACHE);
+
+        $info = $data['_build_info'] ?? [];
+        update_option(self::OPT_BUILD_INFO, $info, false);
+        delete_option(self::LEGACY_OPT_BUILD_INFO);
+
+        do_action('sbgaila_ai_layer_cache_rebuilt', $data, $info, $this);
+
+        if ($this->static_file_writes_enabled()) {
+            if (!empty($data['llms_txt']) && is_string($data['llms_txt'])) {
+                $this->write_static_file('llms.txt', $data['llms_txt']);
+                $this->write_static_file('.well-known/llms.txt', $data['llms_txt']);
+                do_action('sbgaila_ai_layer_llms_txt_built', $data['llms_txt'], $data, $this);
+            }
+
+            if (!empty($data['ai_sitemap_xml']) && is_string($data['ai_sitemap_xml'])) {
+                $this->write_static_file('.well-known/ai-sitemap.xml', $data['ai_sitemap_xml']);
+                $this->write_static_file('ai-sitemap.xml', $data['ai_sitemap_xml']);
+            }
+        }
+    }
+
+
+    private function get_cache_option(): array
+    {
+        $cache = get_option( self::OPT_CACHE, [] );
+
+        if ( ! is_array( $cache ) || empty( $cache ) ) {
+            $legacy_cache = get_option( self::LEGACY_OPT_CACHE, [] );
+            if ( is_array( $legacy_cache ) ) {
+                $cache = $legacy_cache;
+            }
+        }
+
+        return is_array( $cache ) ? $cache : [];
+    }
+
+    private function migrate_legacy_options(): void
+    {
+        $legacy_cache = get_option( self::LEGACY_OPT_CACHE, null );
+        if ( null !== $legacy_cache && false === get_option( self::OPT_CACHE, false ) ) {
+            update_option( self::OPT_CACHE, $legacy_cache, false );
+        }
+
+        $legacy_build_info = get_option( self::LEGACY_OPT_BUILD_INFO, null );
+        if ( null !== $legacy_build_info && false === get_option( self::OPT_BUILD_INFO, false ) ) {
+            update_option( self::OPT_BUILD_INFO, $legacy_build_info, false );
+        }
+    }
+
+    private function should_exclude_post($post): bool
+    {
+        if (!$post || empty($post->ID)) {
+            return true;
+        }
+
+        if (get_post_meta($post->ID, '_yoast_wpseo_meta-robots-noindex', true) === '1') {
+            return true;
+        }
+
+        $slug = get_post_field('post_name', $post->ID);
+        if (is_string($slug) && preg_match('/(^|-)404(\b|$)/i', $slug)) {
+            return true;
+        }
+
+        $title = get_the_title($post->ID);
+        $hay = strtolower(trim((string) $slug . ' ' . (string) $title));
+        $deny = [
+            'cart', 'checkout', 'my account', 'account', 'login', 'logout',
+            'privacy', 'terms', 'refund', 'wpforms', 'thank you', 'subscribe',
+            'unsubscribe', 'opt-out', 'confirmation', 'payment', 'invoice',
+            'donate', 'donation', 'quote', 'estimate', 'booking', 'appointment',
+            'maintenance', 'coming soon',
+        ];
+
+        foreach ($deny as $word) {
+            if (strpos($hay, $word) !== false) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function categorize_post($post): string
+    {
+        $post_type = get_post_type($post);
+        if ($post_type === 'post') {
+            return 'blog';
+        }
+        if ($post_type === 'page') {
+            return 'page';
+        }
+        return 'other';
+    }
+
+    private function get_machine_site_description(): string
+    {
+        $desc = (string) get_bloginfo('description');
+        $desc = (string) apply_filters('sbgaila_ai_layer_site_description', $desc);
+        if (trim($desc) === '') {
+            $desc = 'Business website and services information.';
+        }
+        return $desc;
+    }
+
+    private function build_ai_layer(): array
+    {
+        $items = get_posts([
+            'post_type' => ['page', 'post'],
+            'post_status' => 'publish',
+            'numberposts' => 2000,
+            'orderby' => 'modified',
+            'order' => 'DESC',
+        ]);
+
+        $site = [
+            'name' => get_bloginfo('name'),
+            'url' => home_url('/'),
+            'description' => $this->get_machine_site_description(),
+            'generated_at' => gmdate('c'),
+            'plugin_version' => defined('SBGAILA_AI_LAYER_VERSION') ? SBGAILA_AI_LAYER_VERSION : '0.0.0',
+        ];
+
+        $urls = [];
+        foreach ($items as $post) {
+            if ($this->should_exclude_post($post)) {
+                continue;
+            }
+
+            $category = $this->categorize_post($post);
+            $urls[] = [
+                'url' => get_permalink($post),
+                'title' => html_entity_decode(
+                    wp_strip_all_tags(get_the_title($post)),
+                    ENT_QUOTES | ENT_HTML5,
+                    'UTF-8'
+                ),
+                'excerpt' => $this->build_ai_excerpt($post, $category, $site),
+                'modified' => get_post_modified_time('c', true, $post),
+                'category' => $category,
+                'post_type' => $post->post_type,
+            ];
+        }
+
+        $llm_index = [
+            'name' => $site['name'] . ' AI Layer Index',
+            'site' => $site,
+            'resources' => [
+                ['name' => 'AI Discovery', 'url' => home_url('/ai-discovery'), 'type' => 'text/html'],
+                ['name' => 'LLM Index', 'url' => home_url('/.well-known/llm-index.json'), 'type' => 'application/json'],
+                ['name' => 'LLMs Manifest', 'url' => home_url('/llms.txt'), 'type' => 'text/plain'],
+                ['name' => 'AI Sitemap', 'url' => home_url('/.well-known/ai-sitemap.xml'), 'type' => 'application/xml'],
+                ['name' => 'Entities', 'url' => home_url('/entities.json'), 'type' => 'application/json'],
+                ['name' => 'Knowledge Graph', 'url' => home_url('/knowledge.graph.jsonld'), 'type' => 'application/ld+json'],
+            ],
+            'content' => $urls,
+        ];
+
+        $llms_txt = $this->build_llms_txt($site);
+        $ai_sitemap_xml = $this->build_ai_sitemap($urls);
+        $entities = $this->build_entities_minimal($site);
+        $knowledge_graph = $this->build_knowledge_graph_minimal($site);
+
+        $entities = apply_filters('sbgaila_ai_layer_schema_output', $entities, 'entities', $site, $this);
+        $knowledge_graph = apply_filters('sbgaila_ai_layer_schema_output', $knowledge_graph, 'knowledge_graph', $site, $this);
+
+        $ai_discovery_html = $this->build_ai_discovery_html($site);
+
+        $build_info = [
+            'built_at_gmt' => gmdate('c'),
+            'url_count' => is_array($urls) ? count($urls) : 0,
+            'entity_count' => is_array($entities) ? count($entities) : 0,
+            'plugin_version' => $site['plugin_version'],
+        ];
+
+        return [
+            'llm_index' => $llm_index,
+            'llms_txt' => $llms_txt,
+            'ai_sitemap_xml' => $ai_sitemap_xml,
+            'entities' => $entities,
+            'knowledge_graph' => $knowledge_graph,
+            'ai_discovery_html' => $ai_discovery_html,
+            '_build_info' => $build_info,
+        ];
+    }
+
+    private function build_ai_discovery_html(array $site): string
+    {
+        $links = [
+            ['name' => 'LLM Index', 'url' => esc_url(home_url('/.well-known/llm-index.json'))],
+            ['name' => 'LLMs Manifest', 'url' => esc_url(home_url('/llms.txt'))],
+            ['name' => 'AI Sitemap', 'url' => esc_url(home_url('/.well-known/ai-sitemap.xml'))],
+            ['name' => 'Entities', 'url' => esc_url(home_url('/entities.json'))],
+            ['name' => 'Knowledge Graph', 'url' => esc_url(home_url('/knowledge.graph.jsonld'))],
+        ];
+
+        $html = "<!doctype html>\n<html lang=\"en\">\n<head>\n";
+        $html .= "  <meta charset=\"utf-8\" />\n";
+        $html .= "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n";
+        $html .= '  <title>' . esc_html($site['name']) . " — AI Discovery</title>\n";
+        $html .= "</head>\n<body style=\"font-family: system-ui, -apple-system, Segoe UI, Arial, sans-serif; max-width: 860px; margin: 40px auto; padding: 0 16px; line-height: 1.6;\">\n";
+        $html .= '  <h1>' . esc_html($site['name']) . " — AI Discovery</h1>\n";
+        $html .= '  <p>' . esc_html__('This page provides discovery links to the official machine-readable AI layer for this site.', 'sbg-ai-layer') . "</p>\n";
+        $html .= '  <h2>' . esc_html__('Resources', 'sbg-ai-layer') . "</h2>\n";
+        $html .= "  <ul>\n";
+        foreach ($links as $link) {
+            $html .= '    <li><a href="' . esc_url($link['url']) . '">' . esc_html($link['name']) . "</a></li>\n";
+        }
+        $html .= "  </ul>\n";
+        $html .= "</body>\n</html>";
+
+        return $html;
+    }
+
+    private function build_llms_txt(array $site): string
+    {
+        $lines = [];
+        $lines[] = '# llms.txt - ' . $site['name'];
+        $lines[] = '# Generated: ' . $site['generated_at'];
+        $lines[] = '';
+        $lines[] = 'User-agent: *';
+        $lines[] = 'Disallow: /wp-admin/';
+        $lines[] = 'Allow: /wp-admin/admin-ajax.php';
+        $lines[] = '';
+        $lines[] = 'Sitemap: ' . home_url('/sitemap_index.xml');
+        $lines[] = 'AI-Sitemap: ' . home_url('/.well-known/ai-sitemap.xml');
+        $lines[] = 'LLM-Index: ' . home_url('/.well-known/llm-index.json');
+
+        return implode("\n", $lines) . "\n";
+    }
+
+    private function build_ai_sitemap(array $urls): string
+    {
+        $xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+        $xml .= "<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n";
+
+        foreach ($urls as $item) {
+            $loc = isset($item['url']) ? esc_url($item['url']) : '';
+            if ($loc === '') {
+                continue;
+            }
+            $lastmod = isset($item['modified']) ? esc_html($item['modified']) : '';
+            $xml .= "  <url>\n";
+            $xml .= "    <loc>{$loc}</loc>\n";
+            if ($lastmod !== '') {
+                $xml .= "    <lastmod>{$lastmod}</lastmod>\n";
+            }
+            $xml .= "  </url>\n";
+        }
+
+        $xml .= "</urlset>\n";
+        return $xml;
+    }
+
+    private function build_entities_minimal(array $site): array
+    {
+        return [
+            [
+                'id' => home_url('/#org'),
+                'type' => 'Organization',
+                'name' => $site['name'],
+                'url' => home_url('/'),
+            ],
+        ];
+    }
+
+    private function build_knowledge_graph_minimal(array $site): array
+    {
+        return [
+            '@context' => 'https://schema.org',
+            '@graph' => [
+                [
+                    '@id' => home_url('/#org'),
+                    '@type' => 'Organization',
+                    'name' => $site['name'],
+                    'url' => home_url('/'),
+                ],
+            ],
+        ];
+    }
+
+    private function build_ai_excerpt($post, string $category, array $site): string
+    {
+        $excerpt = get_post_field('post_excerpt', $post);
+        $raw = (is_string($excerpt) && trim($excerpt) !== '') ? $excerpt : (string) get_post_field('post_content', $post);
+
+        $raw = preg_replace('~<script\b[^>]*>.*?</script>~is', ' ', $raw);
+        $raw = preg_replace('~<style\b[^>]*>.*?</style>~is', ' ', $raw);
+        $raw = preg_replace('/\[(vc_[^\]]+)\]/i', ' ', $raw);
+        $raw = preg_replace('/\[(\/vc_[^\]]+)\]/i', ' ', $raw);
+
+        if (function_exists('strip_shortcodes')) {
+            $raw = strip_shortcodes($raw);
+        }
+
+        $raw = wp_strip_all_tags((string) $raw, true);
+        $raw = html_entity_decode($raw, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        $raw = preg_replace('/\s+/u', ' ', $raw);
+        $raw = trim((string) $raw);
+
+        $max_words = (int) apply_filters('sbgaila_ai_layer_excerpt_words', self::DEFAULT_EXCERPT_WORDS, $category, $post, $site, $this);
+        $max_chars = (int) apply_filters('sbgaila_ai_layer_excerpt_max_chars', self::DEFAULT_EXCERPT_MAX_CHARS, $category, $post, $site, $this);
+
+        if ($max_words > 0) {
+            $raw = wp_trim_words($raw, $max_words, '…');
+        }
+
+        if ($max_chars > 0 && function_exists('mb_strlen') && function_exists('mb_substr') && mb_strlen($raw) > $max_chars) {
+            $raw = mb_substr($raw, 0, $max_chars);
+            $raw = rtrim($raw) . '…';
+        } elseif ($max_chars > 0 && strlen($raw) > $max_chars) {
+            $raw = substr($raw, 0, $max_chars);
+            $raw = rtrim($raw) . '…';
+        }
+
+        return $raw;
+    }
+
+    private function static_file_writes_enabled(): bool
+    {
+        return (bool) apply_filters('sbgaila_ai_layer_enable_static_file_writes', false, $this);
+    }
+
+    private function write_static_file(string $relative_path, string $content): void
+    {
+        if (!$this->static_file_writes_enabled()) {
+            return;
+        }
+
+        $relative_path = ltrim($relative_path, '/\\');
+        if ($relative_path === '' || $content === '') {
+            return;
+        }
+
+        $path = trailingslashit(ABSPATH) . $relative_path;
+        $dir = dirname($path);
+
+        if (!function_exists('WP_Filesystem')) {
+            require_once ABSPATH . 'wp-admin/includes/file.php';
+        }
+
+        global $wp_filesystem;
+
+        WP_Filesystem();
+
+        if (!$wp_filesystem) {
+            return;
+        }
+
+        if (!$wp_filesystem->is_dir($dir)) {
+            $wp_filesystem->mkdir($dir, FS_CHMOD_DIR);
+        }
+
+        if (!$wp_filesystem->is_dir($dir)) {
+            return;
+        }
+
+        $wp_filesystem->put_contents($path, $content, FS_CHMOD_FILE);
+    }
+}

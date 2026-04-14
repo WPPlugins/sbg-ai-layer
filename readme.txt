@@ -1,73 +1,75 @@
 === SBG AI Layer ===
 Contributors: tdainat01
-Tags: ai, seo, llms, schema, sitemap
+Tags: ai, seo, schema, llm, discovery
 Requires at least: 6.0
 Tested up to: 6.9
 Requires PHP: 7.4
-Stable tag: 2.0.4
+Stable tag: 2.1.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-Adds AI discovery and machine-readable AI endpoints to help modern crawlers understand your WordPress site.
+SBG AI Layer adds AI discovery endpoints and machine-readable structured outputs to help modern crawlers understand your WordPress site.
 
 == Description ==
 
-SBG AI Layer adds a public AI discovery page and a set of machine-readable endpoints for AI-oriented crawlers and indexing systems.
+SBG AI Layer gives your WordPress site a lightweight AI discovery layer using machine-readable endpoints and structured outputs.
 
-The plugin is designed to stay lightweight in the free version while exposing extension hooks for future add-ons.
-
-This plugin does not send any data to external services in the free version.
+The free version focuses on foundational discovery and indexing support so AI systems, search tools, and language models can better interpret your site.
 
 Features include:
 
-* AI discovery page
-* LLM index JSON endpoint
-* llms.txt endpoint
-* AI sitemap XML endpoint
-* Minimal entities JSON endpoint
-* Minimal knowledge graph JSON-LD endpoint
-* Manual cache rebuild from the admin screen
-* Automatic rebuilds on content changes and scheduled rebuilds twice daily
+- AI discovery endpoint
+- LLM index output
+- llms.txt support
+- AI sitemap output
+- Entities output
+- Knowledge graph output
+- Lightweight admin interface
 
-Typical endpoint URLs include:
+The plugin works on its own and does not require an external service in the free version.
 
-* /ai-discovery
-* /.well-known/llm-index.json
-* /llms.txt
-* /.well-known/ai-sitemap.xml
-* /entities.json
-* /knowledge.graph.jsonld
+SBG AI Layer Pro is available separately for sites that need advanced AI enrichment, remote analysis, automation, and expanded optimization features.
 
 == Installation ==
 
-1. Upload the plugin folder to `/wp-content/plugins/` or install it through the WordPress Plugins screen.
-2. Activate the plugin through the Plugins screen in WordPress.
-3. Visit **Settings > SBG AI Layer**.
-4. Review the generated endpoint URLs.
-5. Visit **Settings > Permalinks** and click **Save Changes** once if your rewrite rules need to be refreshed.
+1. Upload the plugin files to the `/wp-content/plugins/sbg-ai-layer` directory, or install the plugin through the WordPress plugin repository.
+2. Activate the plugin through the 'Plugins' screen in WordPress.
+3. Visit Settings > SBG AI Layer.
+4. Review the generated endpoint URLs and save permalinks once if needed.
 
 == Frequently Asked Questions ==
 
-= Does this plugin require a paid account? =
+= Does the free version require an external service? =
 
-No. The free plugin works on its own.
+No. The free version works independently and provides the core discovery endpoints and structured outputs locally.
 
-= Does the plugin overwrite my robots.txt file? =
+= What does Pro add? =
 
-No. If another plugin manages robots.txt, make sure it does not block your AI endpoints.
+The Pro version adds advanced AI enrichment, remote analysis, expanded artifact generation, and automation features.
 
-= Will the plugin write files into my site root? =
+= Will this slow down my site? =
 
-Not by default. The free plugin serves its endpoints through WordPress rewrite rules. Static file writes are disabled unless a developer explicitly enables them with a filter.
+The free version is designed to stay lightweight and avoids heavy remote processing.
+
+== Screenshots ==
+
+1. Admin settings page
+2. AI discovery endpoint
+3. Structured output examples
 
 == Changelog ==
+= 2.1.4 =
+* Fixed admin endpoints table rendering issue causing malformed markup
+* Improved upgrade-to-Pro notice messaging for clarity and compliance
+* Refined Upgrade to Pro admin panel copy and positioning
+* Ensured consistent Pro detection behavior for notice and panel visibility
+* Aligned readme copy with in-plugin upgrade funnel messaging
+* Minor admin UI polish and wording improvements
 
-= 2.0.2 =
-* Fixed text domain consistency for WordPress.org submission.
-* Hardened output escaping and admin handling.
-* Removed manual translation loading for WordPress.org compatibility.
-* Disabled static file writes by default and switched optional writes to the WordPress filesystem API.
-* Confirmed the free plugin does not send data to external services.
+= 2.1.3 =
+* Refined Free admin experience
+* Added and polished Pro upgrade funnel
+* Improved marketplace-facing copy
 
-= 2.0.1 =
-* Initial public free plugin build.
+= 2.0.4 =
+* Initial stable release

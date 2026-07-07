@@ -19,6 +19,8 @@ class SBGAILA_AI_Layer
 
     private const DEFAULT_EXCERPT_WORDS = 70;
     private const DEFAULT_EXCERPT_MAX_CHARS = 600;
+    private const MAX_CONTENT_ITEMS = 2000;
+    private const CONTENT_QUERY_BATCH_SIZE = 100;
 
     public static function features(): array
     {
@@ -62,7 +64,10 @@ class SBGAILA_AI_Layer
         $layer->migrate_legacy_options();
         $layer->add_rewrite_rules();
         flush_rewrite_rules();
-        $layer->rebuild_cache();
+
+        if (!wp_next_scheduled(self::CRON_HOOK_ONCE)) {
+            wp_schedule_single_event(time() + 120, self::CRON_HOOK_ONCE);
+        }
     }
 
     public static function deactivate(): void
@@ -344,15 +349,64 @@ class SBGAILA_AI_Layer
         return $desc;
     }
 
+    private function get_ai_layer_post_ids(): array
+    {
+        $ids = [];
+        $paged = 1;
+        $limit = (int) apply_filters('sbgaila_ai_layer_content_limit', self::MAX_CONTENT_ITEMS, $this);
+        $batch_size = (int) apply_filters('sbgaila_ai_layer_content_query_batch_size', self::CONTENT_QUERY_BATCH_SIZE, $this);
+
+        if ($limit < 1) {
+            $limit = self::MAX_CONTENT_ITEMS;
+        }
+
+        if ($batch_size < 1) {
+            $batch_size = self::CONTENT_QUERY_BATCH_SIZE;
+        }
+
+        $batch_size = min($batch_size, 200);
+
+        while (count($ids) < $limit) {
+            $remaining = $limit - count($ids);
+            $per_page = min($batch_size, $remaining);
+
+            $query = new WP_Query([
+                'post_type'              => ['page', 'post'],
+                'post_status'            => 'publish',
+                'fields'                 => 'ids',
+                'posts_per_page'         => $per_page,
+                'paged'                  => $paged,
+                'orderby'                => 'modified',
+                'order'                  => 'DESC',
+                'no_found_rows'          => true,
+                'ignore_sticky_posts'    => true,
+                'update_post_meta_cache' => false,
+                'update_post_term_cache' => false,
+            ]);
+
+            if (empty($query->posts) || !is_array($query->posts)) {
+                break;
+            }
+
+            foreach ($query->posts as $post_id) {
+                $ids[] = (int) $post_id;
+            }
+
+            if (count($query->posts) < $per_page) {
+                break;
+            }
+
+            $paged++;
+        }
+
+        wp_reset_postdata();
+
+        return $ids;
+    }
+
     private function build_ai_layer(): array
     {
-        $items = get_posts([
-            'post_type' => ['page', 'post'],
-            'post_status' => 'publish',
-            'numberposts' => 2000,
-            'orderby' => 'modified',
-            'order' => 'DESC',
-        ]);
+        $post_ids = $this->get_ai_layer_post_ids();
 
         $site = [
             'name' => get_bloginfo('name'),
@@ -363,8 +417,10 @@ class SBGAILA_AI_Layer
         ];
 
         $urls = [];
-        foreach ($items as $post) {
-            if ($this->should_exclude_post($post)) {
+        foreach ($post_ids as $post_id) {
+            $post = get_post($post_id);
+
+            if (!$post instanceof WP_Post || $this->should_exclude_post($post)) {
                 continue;
             }
 

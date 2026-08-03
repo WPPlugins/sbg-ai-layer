@@ -4,7 +4,7 @@ Tags: ai, seo, schema, llm, discovery
 Requires at least: 6.0
 Tested up to: 6.9
 Requires PHP: 7.4
-Stable tag: 2.1.5
+Stable tag: 2.1.6
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -58,6 +58,10 @@ The free version is designed to stay lightweight and avoids heavy remote process
 3. Structured output examples
 
 == Changelog ==
+= 2.1.6 =
+* Removed Divi shortcode markup from cached public content excerpts while preserving readable enclosed text.
+* Preserved ordinary non-Divi content and unrecognized bracketed prose during excerpt normalization.
+
 = 2.1.5 =
 * Improved activation reliability on larger sites by deferring cache rebuild work until after activation completes.
 * Reduced memory usage during AI layer cache builds by querying post and page IDs in small batches instead of loading all matching content at once.

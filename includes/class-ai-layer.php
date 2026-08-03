@@ -590,6 +590,7 @@ class SBGAILA_AI_Layer
             $raw = strip_shortcodes($raw);
         }
 
+        $raw = $this->strip_divi_shortcodes((string) $raw);
         $raw = wp_strip_all_tags((string) $raw, true);
         $raw = html_entity_decode($raw, ENT_QUOTES | ENT_HTML5, 'UTF-8');
         $raw = preg_replace('/\s+/u', ' ', $raw);
@@ -611,6 +612,38 @@ class SBGAILA_AI_Layer
         }
 
         return $raw;
+    }
+
+    private function strip_divi_shortcodes(string $content): string
+    {
+        if (false === stripos($content, '[et_pb_') && false === stripos($content, '[/et_pb_')) {
+            return $content;
+        }
+
+        preg_match_all('/\[(?:\/)?(et_pb_[a-z0-9_]+)(?=[\s\]\/])/i', $content, $matches);
+        $tags = array_values(array_unique(array_map('strtolower', $matches[1] ?? [])));
+
+        if (!empty($tags) && function_exists('get_shortcode_regex')) {
+            $pattern = get_shortcode_regex($tags);
+
+            do {
+                $cleaned = preg_replace_callback(
+                    '/' . $pattern . '/is',
+                    static function (array $shortcode): string {
+                        return $shortcode[1] . ' ' . ($shortcode[5] ?? '') . ' ' . $shortcode[6];
+                    },
+                    $content
+                );
+
+                if (!is_string($cleaned) || $cleaned === $content) {
+                    break;
+                }
+
+                $content = $cleaned;
+            } while (true);
+        }
+
+        return (string) preg_replace('/\[(?:\/\s*)?et_pb_[a-z0-9_]+(?:\s[^\]]*)?\/?\]/i', ' ', $content);
     }
 
     private function static_file_writes_enabled(): bool

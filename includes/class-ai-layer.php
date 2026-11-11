@@ -519,11 +519,74 @@ class SBGAILA_AI_Layer
         $lines[] = 'Disallow: /wp-admin/';
         $lines[] = 'Allow: /wp-admin/admin-ajax.php';
         $lines[] = '';
-        $lines[] = 'Sitemap: ' . home_url('/sitemap_index.xml');
+        $sitemap_url = $this->get_verified_sitemap_url();
+        if ($sitemap_url !== '') {
+            $lines[] = 'Sitemap: ' . $sitemap_url;
+        }
         $lines[] = 'AI-Sitemap: ' . home_url('/.well-known/ai-sitemap.xml');
         $lines[] = 'LLM-Index: ' . home_url('/.well-known/llm-index.json');
 
         return implode("\n", $lines) . "\n";
+    }
+
+    /**
+     * Find a real WordPress sitemap rather than assuming an SEO plugin is installed.
+     * Only runs when rebuilding the AI layer cache, not on every endpoint request.
+     */
+    private function get_verified_sitemap_url(): string
+    {
+        $candidates = apply_filters(
+            'sbgaila_ai_layer_sitemap_candidates',
+            [home_url('/sitemap_index.xml'), home_url('/wp-sitemap.xml')],
+            $this
+        );
+
+        if (!is_array($candidates)) {
+            return '';
+        }
+
+        foreach ($candidates as $url) {
+            if (!is_string($url) || $url === '') {
+                continue;
+            }
+
+            $response = wp_safe_remote_get($url, [
+                'timeout' => 3,
+                'redirection' => 3,
+                'limit_response_size' => 1048576,
+            ]);
+
+            if (is_wp_error($response) || wp_remote_retrieve_response_code($response) !== 200) {
+                continue;
+            }
+
+            $xml = wp_remote_retrieve_body($response);
+            $xml = preg_replace('/^\\xEF\\xBB\\xBF/', '', $xml);
+            if (!is_string($xml) || !preg_match(
+                '/^\\s*(?:<\\?xml[^>]*\\?>\\s*)?<(?:[\\w.-]+:)?(sitemapindex|urlset)(?:\\s|>)/i',
+                $xml,
+                $match
+            )) {
+                continue;
+            }
+
+            if (function_exists('simplexml_load_string')) {
+                $previous = libxml_use_internal_errors(true);
+                $parsed = simplexml_load_string($xml, 'SimpleXMLElement', LIBXML_NONET);
+                libxml_clear_errors();
+                libxml_use_internal_errors($previous);
+
+                if ($parsed === false) {
+                    continue;
+                }
+            } elseif (!preg_match('/<\\/(?:[\\w.-]+:)?' . preg_quote($match[1], '/') . '\\s*>\\s*$/i', $xml)) {
+                continue;
+            }
+
+            return $url;
+        }
+
+        return '';
     }
 
     private function build_ai_sitemap(array $urls): string

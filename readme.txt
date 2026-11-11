@@ -4,7 +4,7 @@ Tags: ai, seo, schema, llm, discovery
 Requires at least: 6.0
 Tested up to: 6.9
 Requires PHP: 7.4
-Stable tag: 2.1.6
+Stable tag: 2.1.7
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -58,6 +58,11 @@ The free version is designed to stay lightweight and avoids heavy remote process
 3. Structured output examples
 
 == Changelog ==
+= 2.1.7 =
+* Detect and verify the active XML sitemap before including its address in llms.txt.
+* Fall back to the native WordPress sitemap when an SEO plugin sitemap is unavailable.
+* Omit invalid sitemap references while preserving the SBG AI sitemap and discovery endpoints.
+
 = 2.1.6 =
 * Removed Divi shortcode markup from cached public content excerpts while preserving readable enclosed text.
 * Preserved ordinary non-Divi content and unrecognized bracketed prose during excerpt normalization.

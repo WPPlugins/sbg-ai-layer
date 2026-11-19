@@ -109,7 +109,7 @@ class SBGAILA_AI_Layer
         }
 
         $cache = $this->get_cache_option();
-        if (!is_array($cache) || empty($cache)) {
+        if (!is_array($cache) || empty($cache) || ('ai-sitemap' === $ep && (empty($cache['ai_sitemap_xml']) || !is_string($cache['ai_sitemap_xml'])))) {
             $this->rebuild_cache();
             $cache = $this->get_cache_option();
         }
@@ -181,6 +181,14 @@ class SBGAILA_AI_Layer
                 $xml = str_replace(['<script/>', '<script></script>'], '', $xml);
                 $xml = apply_filters('sbgaila_ai_layer_output_ai_sitemap_xml', $xml, $cache, $this);
                 $xml = $filter_payload('ai-sitemap', 'application/xml; charset=utf-8', $xml);
+
+                // Never report a successful sitemap when cache generation or an output filter returns no XML.
+                if (!is_string($xml) || '' === trim($xml)) {
+                    status_header(503);
+                    header('Content-Type: application/xml; charset=utf-8');
+                    echo '<?xml version="1.0" encoding="UTF-8"?><error>AI sitemap temporarily unavailable</error>';
+                    exit;
+                }
 
                                 // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- XML payload is internally generated for the sitemap response.
                 echo is_string( $xml ) ? $xml : '';

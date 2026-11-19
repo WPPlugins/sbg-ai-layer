@@ -3,10 +3,9 @@
  * Plugin Name: SBG AI Layer
  * Plugin URI: https://solutionsbybg.com/
  * Description: Adds AI discovery and machine-readable AI endpoints to help modern crawlers understand your WordPress site.
- * Version: 2.1.7
+ * Version: 2.1.8
  * Author: Solutions By BG
  * Requires at least: 6.0
- * Tested up to: 6.9
  * Requires PHP: 7.4
  * Text Domain: sbg-ai-layer
  * Domain Path: /languages
@@ -18,7 +17,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('SBGAILA_AI_LAYER_VERSION', '2.1.7');
+define('SBGAILA_AI_LAYER_VERSION', '2.1.8');
 define('SBGAILA_AI_LAYER_PATH', plugin_dir_path(__FILE__));
 define('SBGAILA_AI_LAYER_URL', plugin_dir_url(__FILE__));
 

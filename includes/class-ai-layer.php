@@ -36,6 +36,9 @@ class SBGAILA_AI_Layer
     public function __construct()
     {
         add_action('init', [$this, 'add_rewrite_rules']);
+        add_action('init', [$this, 'schedule_rebuild_if_version_changed']);
+        add_filter('rewrite_rules_array', [$this, 'prioritize_sitemap_rewrite_rules'], 20);
+        add_filter('option_rewrite_rules', [$this, 'prioritize_sitemap_rewrite_rules'], 20);
         add_action('init', [$this, 'extensions_init'], 20);
 
         add_filter('query_vars', [$this, 'register_query_vars']);
@@ -91,6 +94,26 @@ class SBGAILA_AI_Layer
         add_rewrite_rule('^ai-sitemap\.xml$', 'index.php?sbgaila_ai_endpoint=ai-sitemap', 'top');
     }
 
+    /**
+     * WordPress's native sitemap pattern also matches ai-sitemap.xml.
+     * Ensure our exact routes are evaluated before that broader pattern.
+     */
+    public function prioritize_sitemap_rewrite_rules(array $rules): array
+    {
+        $priority = [];
+        foreach ([
+            '^ai-sitemap\.xml$',
+            '^\.well-known/ai-sitemap\.xml$',
+        ] as $pattern) {
+            if (isset($rules[$pattern])) {
+                $priority[$pattern] = $rules[$pattern];
+                unset($rules[$pattern]);
+            }
+        }
+
+        return $priority + $rules;
+    }
+
     public function register_query_vars(array $vars): array
     {
         $vars[] = 'sbgaila_ai_endpoint';
@@ -110,7 +133,17 @@ class SBGAILA_AI_Layer
 
         $cache = $this->get_cache_option();
         if (!is_array($cache) || empty($cache) || ('ai-sitemap' === $ep && (empty($cache['ai_sitemap_xml']) || !is_string($cache['ai_sitemap_xml'])))) {
-            $this->rebuild_cache();
+            try {
+                $this->rebuild_cache();
+            } catch (RuntimeException $e) {
+                if ('ai-sitemap' === $ep) {
+                    status_header(503);
+                    header('Content-Type: application/xml; charset=utf-8');
+                    echo '<?xml version="1.0" encoding="UTF-8"?><error>AI sitemap temporarily unavailable</error>';
+                    exit;
+                }
+                throw $e;
+            }
             $cache = $this->get_cache_option();
         }
 
@@ -183,7 +216,7 @@ class SBGAILA_AI_Layer
                 $xml = $filter_payload('ai-sitemap', 'application/xml; charset=utf-8', $xml);
 
                 // Never report a successful sitemap when cache generation or an output filter returns no XML.
-                if (!is_string($xml) || '' === trim($xml)) {
+                if (!is_string($xml) || !$this->is_valid_ai_sitemap($xml)) {
                     status_header(503);
                     header('Content-Type: application/xml; charset=utf-8');
                     echo '<?xml version="1.0" encoding="UTF-8"?><error>AI sitemap temporarily unavailable</error>';
@@ -238,6 +271,21 @@ class SBGAILA_AI_Layer
         }
     }
 
+    /**
+     * Automatic plugin updates do not run activation hooks. Compare the version
+     * of the last successfully published cache to the installed plugin version.
+     */
+    public function schedule_rebuild_if_version_changed(): void
+    {
+        $cache = $this->get_cache_option();
+        $built_version = $cache['_build_info']['plugin_version'] ?? '';
+        $installed_version = defined('SBGAILA_AI_LAYER_VERSION') ? SBGAILA_AI_LAYER_VERSION : '';
+
+        if ($installed_version !== '' && $built_version !== $installed_version) {
+            $this->schedule_rebuild();
+        }
+    }
+
     public function schedule_rebuild(): void
     {
         if (!wp_next_scheduled(self::CRON_HOOK_ONCE)) {
@@ -247,32 +295,99 @@ class SBGAILA_AI_Layer
 
     public function rebuild_cache(): void
     {
-        $data = $this->build_ai_layer();
-        $data = apply_filters('sbgaila_ai_layer_cache_data', $data, $this);
-
-        update_option(self::OPT_CACHE, $data, false);
-        delete_option(self::LEGACY_OPT_CACHE);
-
-        $info = $data['_build_info'] ?? [];
-        update_option(self::OPT_BUILD_INFO, $info, false);
-        delete_option(self::LEGACY_OPT_BUILD_INFO);
-
-        do_action('sbgaila_ai_layer_cache_rebuilt', $data, $info, $this);
-
-        if ($this->static_file_writes_enabled()) {
-            if (!empty($data['llms_txt']) && is_string($data['llms_txt'])) {
-                $this->write_static_file('llms.txt', $data['llms_txt']);
-                $this->write_static_file('.well-known/llms.txt', $data['llms_txt']);
-                do_action('sbgaila_ai_layer_llms_txt_built', $data['llms_txt'], $data, $this);
+        $lock = 'sbgaila_ai_layer_rebuild_lock';
+        $started = time();
+        $token = $started . ':' . bin2hex(random_bytes(8));
+        if (!add_option($lock, $token, '', false)) {
+            $existing = get_option($lock, '');
+            $timestamp = is_string($existing) ? (int) $existing : (int) $existing;
+            if ($timestamp <= 0 || $timestamp > $started - 600) {
+                throw new RuntimeException('AI layer rebuild already in progress.');
             }
 
-            if (!empty($data['ai_sitemap_xml']) && is_string($data['ai_sitemap_xml'])) {
-                $this->write_static_file('.well-known/ai-sitemap.xml', $data['ai_sitemap_xml']);
-                $this->write_static_file('ai-sitemap.xml', $data['ai_sitemap_xml']);
+            // Delete only the lock value we inspected; another process may have replaced it.
+            global $wpdb;
+            $deleted = $wpdb->delete($wpdb->options, ['option_name' => $lock, 'option_value' => $existing], ['%s', '%s']);
+            if (1 !== $deleted) {
+                throw new RuntimeException('AI layer rebuild already in progress.');
+            }
+            wp_cache_delete($lock, 'options');
+            if (!add_option($lock, $token, '', false)) {
+                throw new RuntimeException('AI layer rebuild already in progress.');
+            }
+        }
+
+        try {
+            $data = $this->build_ai_layer();
+            $data = apply_filters('sbgaila_ai_layer_cache_data', $data, $this);
+            if (!is_array($data) || !isset($data['ai_sitemap_xml']) || !is_string($data['ai_sitemap_xml']) || !$this->is_valid_ai_sitemap($data['ai_sitemap_xml'])) {
+                throw new RuntimeException('Generated AI sitemap is invalid.');
+            }
+    
+            // Transactions and row locks are required for safe publication.
+            global $wpdb;
+            $table = $wpdb->get_row($wpdb->prepare('SHOW TABLE STATUS LIKE %s', $wpdb->options), ARRAY_A);
+            if (!is_array($table) || 'InnoDB' !== ($table['Engine'] ?? '')) {
+                throw new RuntimeException('AI layer cache requires an InnoDB options table.');
+            }
+            if (false === $wpdb->query('START TRANSACTION')) {
+                throw new RuntimeException('Could not start AI layer cache transaction.');
+            }
+            try {
+                $owner = $wpdb->get_var($wpdb->prepare(
+                    "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s FOR UPDATE",
+                    $lock
+                ));
+                if ($owner !== $token) {
+                    throw new RuntimeException('AI layer rebuild lock was lost.');
+                }
+
+                $serialized = maybe_serialize($data);
+                $written = $wpdb->query($wpdb->prepare(
+                    "INSERT INTO {$wpdb->options} (option_name, option_value, autoload)
+                     VALUES (%s, %s, 'off')
+                     ON DUPLICATE KEY UPDATE option_value = VALUES(option_value)",
+                    self::OPT_CACHE,
+                    $serialized
+                ));
+                if (false === $written) {
+                    throw new RuntimeException('AI layer cache could not be persisted.');
+                }
+                $stored = $wpdb->get_var($wpdb->prepare(
+                    "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s",
+                    self::OPT_CACHE
+                ));
+                if ($stored !== $serialized) {
+                    throw new RuntimeException('AI layer cache could not be persisted.');
+                }
+                if (false === $wpdb->query('COMMIT')) {
+                    throw new RuntimeException('Could not commit AI layer cache transaction.');
+                }
+                wp_cache_delete(self::OPT_CACHE, 'options');
+                wp_cache_delete('notoptions', 'options');
+                wp_cache_delete('alloptions', 'options');
+            } catch (Throwable $e) {
+                $wpdb->query('ROLLBACK');
+                wp_cache_delete(self::OPT_CACHE, 'options');
+                wp_cache_delete('notoptions', 'options');
+                wp_cache_delete('alloptions', 'options');
+                throw $e;
+            }
+            delete_option(self::LEGACY_OPT_CACHE);
+    
+            $info = $data['_build_info'] ?? [];
+            update_option(self::OPT_BUILD_INFO, $info, false);
+            delete_option(self::LEGACY_OPT_BUILD_INFO);
+    
+            do_action('sbgaila_ai_layer_cache_rebuilt', $data, $info, $this);
+    
+
+        } finally {
+            if (get_option($lock, '') === $token) {
+                delete_option($lock);
             }
         }
     }
-
 
     private function get_cache_option(): array
     {
@@ -597,6 +712,30 @@ class SBGAILA_AI_Layer
         return '';
     }
 
+    private function is_valid_ai_sitemap(string $xml): bool
+    {
+        if ('' === trim($xml)) {
+            return false;
+        }
+
+        if (class_exists('DOMDocument')) {
+            $previous = libxml_use_internal_errors(true);
+            $document = new DOMDocument();
+            try {
+                return $document->loadXML($xml, LIBXML_NONET)
+                    && $document->documentElement
+                    && 'urlset' === $document->documentElement->localName
+                    && 'http://www.sitemaps.org/schemas/sitemap/0.9' === $document->documentElement->namespaceURI;
+            } finally {
+                libxml_clear_errors();
+                libxml_use_internal_errors($previous);
+            }
+        }
+
+        // Reject obviously incomplete output when the XML extension is unavailable.
+        return (bool) preg_match('~^\\s*(?:<\\?xml[^>]*\\?>\\s*)?<urlset\\b[^>]*>.*</urlset>\\s*(?:<!--[\\s\\S]*?-->\\s*)*$~s', $xml);
+    }
+
     private function build_ai_sitemap(array $urls): string
     {
         $xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
@@ -717,45 +856,4 @@ class SBGAILA_AI_Layer
         return (string) preg_replace('/\[(?:\/\s*)?et_pb_[a-z0-9_]+(?:\s[^\]]*)?\/?\]/i', ' ', $content);
     }
 
-    private function static_file_writes_enabled(): bool
-    {
-        return (bool) apply_filters('sbgaila_ai_layer_enable_static_file_writes', false, $this);
-    }
-
-    private function write_static_file(string $relative_path, string $content): void
-    {
-        if (!$this->static_file_writes_enabled()) {
-            return;
-        }
-
-        $relative_path = ltrim($relative_path, '/\\');
-        if ($relative_path === '' || $content === '') {
-            return;
-        }
-
-        $path = trailingslashit(ABSPATH) . $relative_path;
-        $dir = dirname($path);
-
-        if (!function_exists('WP_Filesystem')) {
-            require_once ABSPATH . 'wp-admin/includes/file.php';
-        }
-
-        global $wp_filesystem;
-
-        WP_Filesystem();
-
-        if (!$wp_filesystem) {
-            return;
-        }
-
-        if (!$wp_filesystem->is_dir($dir)) {
-            $wp_filesystem->mkdir($dir, FS_CHMOD_DIR);
-        }
-
-        if (!$wp_filesystem->is_dir($dir)) {
-            return;
-        }
-
-        $wp_filesystem->put_contents($path, $content, FS_CHMOD_FILE);
-    }
 }

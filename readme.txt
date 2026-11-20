@@ -4,7 +4,7 @@ Tags: ai, seo, schema, llm, discovery
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 2.1.8
+Stable tag: 2.1.9
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -58,6 +58,13 @@ The free version is designed to stay lightweight and avoids heavy remote process
 3. Structured output examples
 
 == Changelog ==
+= 2.1.9 =
+* Automatically schedule a cache rebuild after installation or unattended plugin updates when the cached plugin version is outdated.
+* Serve AI sitemaps through cached WordPress endpoints without writing physical sitemap files.
+* Fix sitemap rewrite precedence when WordPress or SEO plugins register competing sitemap routes.
+* Improve sitemap cache integrity, rebuild locking, and failure responses to prevent empty or malformed sitemap publication.
+* Add regression coverage for dynamic-only delivery, cache failures, and concurrent rebuilds.
+
 = 2.1.8 =
 * Rebuild the AI sitemap cache when its cached XML is missing or empty, preventing empty sitemap responses from partially populated caches.
 * Add a regression test for AI sitemap endpoint cache recovery.

@@ -98,8 +98,12 @@ class SBGAILA_AI_Layer
      * WordPress's native sitemap pattern also matches ai-sitemap.xml.
      * Ensure our exact routes are evaluated before that broader pattern.
      */
-    public function prioritize_sitemap_rewrite_rules(array $rules): array
+    public function prioritize_sitemap_rewrite_rules($rules)
     {
+        if (!is_array($rules)) {
+            return $rules;
+        }
+
         $priority = [];
         foreach ([
             '^ai-sitemap\.xml$',

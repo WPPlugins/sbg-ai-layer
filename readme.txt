@@ -4,7 +4,7 @@ Tags: ai, seo, schema, llm, discovery
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 2.1.10
+Stable tag: 2.1.11
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -58,6 +58,14 @@ The free version is designed to stay lightweight and avoids heavy remote process
 3. Structured output examples
 
 == Changelog ==
+= 2.1.11 =
+* Keep expensive cache rebuilds out of public discovery requests and return a temporary unavailable response when the cache is missing.
+* Handle scheduled cache rebuild errors gracefully and retry without interrupting other WordPress scheduled tasks.
+* Exclude password-protected posts from public discovery indexes and sitemaps.
+* Handle unexpected filter values safely to prevent type errors.
+* Serve knowledge graph output with the correct JSON-LD content type.
+* Expand regression tests for endpoint reliability, protected content, and scheduled rebuilds.
+
 = 2.1.10 =
 * Fix a fatal error during WordPress rewrite-rule option loading when the stored value is not an array.
 * Preserve existing sitemap rewrite priority and native sitemap routing.

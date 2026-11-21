@@ -30,7 +30,8 @@ class SBGAILA_AI_Layer
             'license_required' => false,
         ];
 
-        return apply_filters('sbgaila_ai_layer_features', $features);
+        $filtered = apply_filters('sbgaila_ai_layer_features', $features);
+        return is_array($filtered) ? $filtered : $features;
     }
 
     public function __construct()
@@ -44,8 +45,8 @@ class SBGAILA_AI_Layer
         add_filter('query_vars', [$this, 'register_query_vars']);
         add_action('template_redirect', [$this, 'handle_endpoints']);
 
-        add_action(self::CRON_HOOK_RECUR, [$this, 'rebuild_cache']);
-        add_action(self::CRON_HOOK_ONCE, [$this, 'rebuild_cache']);
+        add_action(self::CRON_HOOK_RECUR, [$this, 'cron_rebuild']);
+        add_action(self::CRON_HOOK_ONCE, [$this, 'cron_rebuild']);
 
         add_action('save_post', [$this, 'schedule_rebuild']);
         add_action('deleted_post', [$this, 'schedule_rebuild']);
@@ -118,8 +119,11 @@ class SBGAILA_AI_Layer
         return $priority + $rules;
     }
 
-    public function register_query_vars(array $vars): array
+    public function register_query_vars($vars): array
     {
+        if (!is_array($vars)) {
+            $vars = [];
+        }
         $vars[] = 'sbgaila_ai_endpoint';
         return $vars;
     }
@@ -136,19 +140,13 @@ class SBGAILA_AI_Layer
         }
 
         $cache = $this->get_cache_option();
-        if (!is_array($cache) || empty($cache) || ('ai-sitemap' === $ep && (empty($cache['ai_sitemap_xml']) || !is_string($cache['ai_sitemap_xml'])))) {
-            try {
-                $this->rebuild_cache();
-            } catch (RuntimeException $e) {
-                if ('ai-sitemap' === $ep) {
-                    status_header(503);
-                    header('Content-Type: application/xml; charset=utf-8');
-                    echo '<?xml version="1.0" encoding="UTF-8"?><error>AI sitemap temporarily unavailable</error>';
-                    exit;
-                }
-                throw $e;
-            }
-            $cache = $this->get_cache_option();
+        if (empty($cache) || ('ai-sitemap' === $ep && (empty($cache['ai_sitemap_xml']) || !is_string($cache['ai_sitemap_xml'])))) {
+            $this->schedule_rebuild();
+            status_header(503);
+            header('Retry-After: 300');
+            header('Content-Type: text/plain; charset=utf-8');
+            echo 'AI layer is being generated. Try again shortly.';
+            exit;
         }
 
         $filter_payload = function (string $endpoint, string $content_type, $body) use ($cache) {
@@ -261,8 +259,10 @@ class SBGAILA_AI_Layer
                     $decoded = [];
                 }
 
-                wp_send_json( $decoded, 200, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT );
-                break;
+                status_header(200);
+                // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- JSON is encoded from the decoded payload.
+                echo wp_json_encode( $decoded, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT );
+                exit;
 
             default:
                 while (ob_get_level()) {
@@ -294,6 +294,16 @@ class SBGAILA_AI_Layer
     {
         if (!wp_next_scheduled(self::CRON_HOOK_ONCE)) {
             wp_schedule_single_event(time() + 120, self::CRON_HOOK_ONCE);
+        }
+    }
+
+    public function cron_rebuild(): void
+    {
+        try {
+            $this->rebuild_cache();
+        } catch (Throwable $e) {
+            do_action('sbgaila_ai_layer_debug_log', ['message' => $e->getMessage()]);
+            $this->schedule_rebuild();
         }
     }
 
@@ -422,7 +432,7 @@ class SBGAILA_AI_Layer
 
     private function should_exclude_post($post): bool
     {
-        if (!$post || empty($post->ID)) {
+        if (!$post || empty($post->ID) || !empty($post->post_password)) {
             return true;
         }
 
@@ -500,6 +510,7 @@ class SBGAILA_AI_Layer
             $query = new WP_Query([
                 'post_type'              => ['page', 'post'],
                 'post_status'            => 'publish',
+                'has_password'           => false,
                 'fields'                 => 'ids',
                 'posts_per_page'         => $per_page,
                 'paged'                  => $paged,

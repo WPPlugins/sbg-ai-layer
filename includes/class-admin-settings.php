@@ -76,11 +76,16 @@ class SBGAILA_Admin_Settings
         check_admin_referer('sbgaila_ai_rebuild');
 
         $ok = '1';
+        $reason = '';
 
         try {
             $this->layer->rebuild_cache();
         } catch (Throwable $e) {
             $ok = '0';
+            if ($e instanceof RuntimeException && $e->getCode() === SBGAILA_AI_Layer::REBUILD_ERROR_STORAGE_ENGINE) {
+                $reason = 'storage_engine';
+            }
+            error_log('SBG AI Layer: manual cache rebuild failed: ' . $e->getMessage());
 
             do_action(
                 'sbgaila_ai_layer_debug_log',
@@ -98,6 +103,7 @@ class SBGAILA_Admin_Settings
                     'page'    => 'sbg-ai-layer',
                     'rebuilt' => '1',
                     'ok'      => $ok,
+                    'reason'  => $reason,
                 ],
                 admin_url('options-general.php')
             )
@@ -204,6 +210,7 @@ class SBGAILA_Admin_Settings
 
         $rebuilt = filter_input(INPUT_GET, 'rebuilt', FILTER_SANITIZE_FULL_SPECIAL_CHARS);
         $ok      = filter_input(INPUT_GET, 'ok', FILTER_SANITIZE_FULL_SPECIAL_CHARS);
+        $reason  = filter_input(INPUT_GET, 'reason', FILTER_SANITIZE_FULL_SPECIAL_CHARS);
 
         $endpoints     = $this->endpoints();
         $info          = $this->build_info();
@@ -215,8 +222,10 @@ class SBGAILA_Admin_Settings
         if ($rebuilt === '1') {
             if ($ok === '1') {
                 echo '<div class="notice notice-success"><p>' . esc_html__('Cache rebuilt.', 'sbg-ai-layer') . '</p></div>';
+            } elseif ($reason === 'storage_engine') {
+                echo '<div class="notice notice-error"><p>' . esc_html__('Rebuild failed: the WordPress options table must use InnoDB or MyISAM. Ask your hosting provider or plugin support to check the storage engine and PHP error log.', 'sbg-ai-layer') . '</p></div>';
             } else {
-                echo '<div class="notice notice-error"><p>' . esc_html__('Rebuild failed. Check your PHP error log.', 'sbg-ai-layer') . '</p></div>';
+                echo '<div class="notice notice-error"><p>' . esc_html__('Rebuild failed. Check your PHP error log or contact plugin support.', 'sbg-ai-layer') . '</p></div>';
             }
         }
 

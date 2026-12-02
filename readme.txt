@@ -4,7 +4,7 @@ Tags: ai, seo, schema, llm, discovery
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 2.1.11
+Stable tag: 2.1.12
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -58,6 +58,11 @@ The free version is designed to stay lightweight and avoids heavy remote process
 3. Structured output examples
 
 == Changelog ==
+= 2.1.12 =
+* Restore cache rebuilding on legacy MyISAM options tables using verified conditional publication while retaining InnoDB transaction protection.
+* Improve rebuild error logging and administrator guidance.
+* Preserve existing caches when candidate preparation or publication is rejected.
+
 = 2.1.11 =
 * Keep expensive cache rebuilds out of public discovery requests and return a temporary unavailable response when the cache is missing.
 * Handle scheduled cache rebuild errors gracefully and retry without interrupting other WordPress scheduled tasks.

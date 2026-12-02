@@ -10,6 +10,7 @@ class SBGAILA_AI_Layer
 {
     public const OPT_CACHE = 'sbgaila_ai_layer_cache';
     public const OPT_BUILD_INFO = 'sbgaila_ai_layer_build_info';
+    public const REBUILD_ERROR_STORAGE_ENGINE = 1001;
 
     private const LEGACY_OPT_CACHE = 'sbg_ai_layer_cache';
     private const LEGACY_OPT_BUILD_INFO = 'sbg_ai_layer_build_info';
@@ -302,6 +303,7 @@ class SBGAILA_AI_Layer
         try {
             $this->rebuild_cache();
         } catch (Throwable $e) {
+            error_log('SBG AI Layer: scheduled cache rebuild failed: ' . $e->getMessage());
             do_action('sbgaila_ai_layer_debug_log', ['message' => $e->getMessage()]);
             $this->schedule_rebuild();
         }
@@ -309,6 +311,16 @@ class SBGAILA_AI_Layer
 
     public function rebuild_cache(): void
     {
+        global $wpdb;
+        $table = $wpdb->get_row($wpdb->prepare('SHOW TABLE STATUS WHERE Name = %s', $wpdb->options), ARRAY_A);
+        $engine = is_array($table) ? ($table['Engine'] ?? '') : '';
+        if (!in_array($engine, ['InnoDB', 'MyISAM'], true)) {
+            throw new RuntimeException(
+                'AI layer cache requires an InnoDB or MyISAM options table; storage engine is unsupported or could not be detected.',
+                self::REBUILD_ERROR_STORAGE_ENGINE
+            );
+        }
+
         $lock = 'sbgaila_ai_layer_rebuild_lock';
         $started = time();
         $token = $started . ':' . bin2hex(random_bytes(8));
@@ -320,12 +332,15 @@ class SBGAILA_AI_Layer
             }
 
             // Delete only the lock value we inspected; another process may have replaced it.
-            global $wpdb;
             $deleted = $wpdb->delete($wpdb->options, ['option_name' => $lock, 'option_value' => $existing], ['%s', '%s']);
             if (1 !== $deleted) {
                 throw new RuntimeException('AI layer rebuild already in progress.');
             }
             wp_cache_delete($lock, 'options');
+            // A terminated MyISAM rebuild may have left its private candidate.
+            if (preg_match('/^\d+:[a-f0-9]{16}$/D', (string) $existing)) {
+                delete_option('sbgaila_ai_layer_candidate_' . str_replace(':', '_', $existing));
+            }
             if (!add_option($lock, $token, '', false)) {
                 throw new RuntimeException('AI layer rebuild already in progress.');
             }
@@ -338,54 +353,52 @@ class SBGAILA_AI_Layer
                 throw new RuntimeException('Generated AI sitemap is invalid.');
             }
     
-            // Transactions and row locks are required for safe publication.
-            global $wpdb;
-            $table = $wpdb->get_row($wpdb->prepare('SHOW TABLE STATUS LIKE %s', $wpdb->options), ARRAY_A);
-            if (!is_array($table) || 'InnoDB' !== ($table['Engine'] ?? '')) {
-                throw new RuntimeException('AI layer cache requires an InnoDB options table.');
-            }
-            if (false === $wpdb->query('START TRANSACTION')) {
-                throw new RuntimeException('Could not start AI layer cache transaction.');
-            }
-            try {
-                $owner = $wpdb->get_var($wpdb->prepare(
-                    "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s FOR UPDATE",
-                    $lock
-                ));
-                if ($owner !== $token) {
-                    throw new RuntimeException('AI layer rebuild lock was lost.');
+            if ('MyISAM' === $engine) {
+                $this->publish_myisam_cache($data, $lock, $token);
+            } else {
+                if (false === $wpdb->query('START TRANSACTION')) {
+                    throw new RuntimeException('Could not start AI layer cache transaction.');
                 }
+                try {
+                    $owner = $wpdb->get_var($wpdb->prepare(
+                        "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s FOR UPDATE",
+                        $lock
+                    ));
+                    if ($owner !== $token) {
+                        throw new RuntimeException('AI layer rebuild lock was lost.');
+                    }
 
-                $serialized = maybe_serialize($data);
-                $written = $wpdb->query($wpdb->prepare(
-                    "INSERT INTO {$wpdb->options} (option_name, option_value, autoload)
-                     VALUES (%s, %s, 'off')
-                     ON DUPLICATE KEY UPDATE option_value = VALUES(option_value)",
-                    self::OPT_CACHE,
-                    $serialized
-                ));
-                if (false === $written) {
-                    throw new RuntimeException('AI layer cache could not be persisted.');
+                    $serialized = maybe_serialize($data);
+                    $written = $wpdb->query($wpdb->prepare(
+                        "INSERT INTO {$wpdb->options} (option_name, option_value, autoload)
+                         VALUES (%s, %s, 'off')
+                         ON DUPLICATE KEY UPDATE option_value = VALUES(option_value)",
+                        self::OPT_CACHE,
+                        $serialized
+                    ));
+                    if (false === $written) {
+                        throw new RuntimeException('AI layer cache could not be persisted.');
+                    }
+                    $stored = $wpdb->get_var($wpdb->prepare(
+                        "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s",
+                        self::OPT_CACHE
+                    ));
+                    if ($stored !== $serialized) {
+                        throw new RuntimeException('AI layer cache could not be persisted.');
+                    }
+                    if (false === $wpdb->query('COMMIT')) {
+                        throw new RuntimeException('Could not commit AI layer cache transaction.');
+                    }
+                    wp_cache_delete(self::OPT_CACHE, 'options');
+                    wp_cache_delete('notoptions', 'options');
+                    wp_cache_delete('alloptions', 'options');
+                } catch (Throwable $e) {
+                    $wpdb->query('ROLLBACK');
+                    wp_cache_delete(self::OPT_CACHE, 'options');
+                    wp_cache_delete('notoptions', 'options');
+                    wp_cache_delete('alloptions', 'options');
+                    throw $e;
                 }
-                $stored = $wpdb->get_var($wpdb->prepare(
-                    "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s",
-                    self::OPT_CACHE
-                ));
-                if ($stored !== $serialized) {
-                    throw new RuntimeException('AI layer cache could not be persisted.');
-                }
-                if (false === $wpdb->query('COMMIT')) {
-                    throw new RuntimeException('Could not commit AI layer cache transaction.');
-                }
-                wp_cache_delete(self::OPT_CACHE, 'options');
-                wp_cache_delete('notoptions', 'options');
-                wp_cache_delete('alloptions', 'options');
-            } catch (Throwable $e) {
-                $wpdb->query('ROLLBACK');
-                wp_cache_delete(self::OPT_CACHE, 'options');
-                wp_cache_delete('notoptions', 'options');
-                wp_cache_delete('alloptions', 'options');
-                throw $e;
             }
             delete_option(self::LEGACY_OPT_CACHE);
     
@@ -397,9 +410,89 @@ class SBGAILA_AI_Layer
     
 
         } finally {
-            if (get_option($lock, '') === $token) {
-                delete_option($lock);
+            // Compare and delete in one statement; never release a replacement owner's lock.
+            $wpdb->delete($wpdb->options, ['option_name' => $lock, 'option_value' => $token], ['%s', '%s']);
+            wp_cache_delete($lock, 'options');
+            wp_cache_delete('notoptions', 'options');
+            wp_cache_delete('alloptions', 'options');
+        }
+    }
+
+    /**
+     * MyISAM cannot roll back writes. Stage and verify privately, then publish
+     * one row conditionally on both the candidate bytes and current lock.
+     */
+    private function publish_myisam_cache(array $data, string $lock, string $token): void
+    {
+        global $wpdb;
+        $candidate = 'sbgaila_ai_layer_candidate_' . str_replace(':', '_', $token);
+        $serialized = maybe_serialize($data);
+        try {
+            // A stale worker must not create a candidate after losing ownership.
+            $staged = $wpdb->query($wpdb->prepare(
+                "INSERT INTO {$wpdb->options} (option_name, option_value, autoload)
+                 SELECT %s, %s, 'off' FROM {$wpdb->options} AS lock_row
+                 WHERE lock_row.option_name = %s AND BINARY lock_row.option_value = BINARY %s",
+                $candidate,
+                $serialized,
+                $lock,
+                $token
+            ));
+            if (1 !== $staged || $wpdb->get_var($wpdb->prepare(
+                "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s",
+                $candidate
+            )) !== $serialized) {
+                throw new RuntimeException('AI layer cache candidate could not be verified.');
             }
+
+            // MyISAM serializes this statement's reads and write at table level.
+            // The live row is untouched unless both predicates still match.
+            $written = $wpdb->query($wpdb->prepare(
+                "INSERT INTO {$wpdb->options} (option_name, option_value, autoload)
+                 SELECT %s, staged.option_value, 'off'
+                 FROM {$wpdb->options} AS staged
+                 JOIN {$wpdb->options} AS lock_row ON lock_row.option_name = %s
+                 WHERE staged.option_name = %s
+                   AND BINARY staged.option_value = BINARY %s
+                   AND BINARY lock_row.option_value = BINARY %s
+                 ON DUPLICATE KEY UPDATE option_value = VALUES(option_value)",
+                self::OPT_CACHE,
+                $lock,
+                $candidate,
+                $serialized,
+                $token
+            ));
+            if (false === $written) {
+                throw new RuntimeException('AI layer cache could not be persisted.');
+            }
+
+            // Zero affected rows may mean an unchanged cache or a failed predicate.
+            // Verify all three rows in one read before accepting either outcome.
+            $verified = $wpdb->get_var($wpdb->prepare(
+                "SELECT 1 FROM {$wpdb->options} AS published
+                 JOIN {$wpdb->options} AS staged ON staged.option_name = %s
+                 JOIN {$wpdb->options} AS lock_row ON lock_row.option_name = %s
+                 WHERE published.option_name = %s
+                   AND BINARY published.option_value = BINARY staged.option_value
+                   AND BINARY staged.option_value = BINARY %s
+                   AND BINARY lock_row.option_value = BINARY %s",
+                $candidate,
+                $lock,
+                self::OPT_CACHE,
+                $serialized,
+                $token
+            ));
+            if ('1' !== (string) $verified) {
+                throw new RuntimeException('AI layer cache publication could not be verified or rebuild lock was lost.');
+            }
+        } finally {
+            // This row is unique to the rebuild, including after a lock transfer.
+            // It was inserted directly, so do not depend on WordPress option caches.
+            $wpdb->delete($wpdb->options, ['option_name' => $candidate], ['%s']);
+            wp_cache_delete($candidate, 'options');
+            wp_cache_delete(self::OPT_CACHE, 'options');
+            wp_cache_delete('notoptions', 'options');
+            wp_cache_delete('alloptions', 'options');
         }
     }
 
